@@ -15,16 +15,15 @@ pub const MODEL_DIMS: usize = 384;
 pub const MAX_TOKENS: usize = 128;
 
 enum Backend {
-    Onnx {
-        session: Session,
-        tokenizer: Tokenizer,
-        with_token_type_ids: bool,
-        sentence_embedding: bool,
-    },
-    Http {
-        url: String,
-        model: String,
-    },
+    Onnx(Box<OnnxBackend>),
+    Http { url: String, model: String },
+}
+
+struct OnnxBackend {
+    session: Session,
+    tokenizer: Tokenizer,
+    with_token_type_ids: bool,
+    sentence_embedding: bool,
 }
 
 pub struct Embedder {
@@ -85,28 +84,23 @@ impl Embedder {
             .any(|output| output.name() == "sentence_embedding");
 
         Ok(Self {
-            backend: Backend::Onnx {
+            backend: Backend::Onnx(Box::new(OnnxBackend {
                 session,
                 tokenizer,
                 with_token_type_ids,
                 sentence_embedding,
-            },
+            })),
         })
     }
 
     /// Embed a batch of texts. Vectors are mean-pooled and L2-normalised.
     pub fn embed(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         match &mut self.backend {
-            Backend::Onnx {
-                session,
-                tokenizer,
-                with_token_type_ids,
-                sentence_embedding,
-            } => embed_onnx(
-                session,
-                tokenizer,
-                *with_token_type_ids,
-                *sentence_embedding,
+            Backend::Onnx(onnx) => embed_onnx(
+                &mut onnx.session,
+                &onnx.tokenizer,
+                onnx.with_token_type_ids,
+                onnx.sentence_embedding,
                 texts,
             ),
             Backend::Http { url, model } => embed_http(url, model, texts),
@@ -155,8 +149,8 @@ fn embed_onnx(
 
     let shape = vec![batch as i64, seq_len as i64];
     let ids = Tensor::from_array((shape.clone(), ids)).context("build input_ids tensor")?;
-    let mask_tensor = Tensor::from_array((shape.clone(), mask.clone()))
-        .context("build attention_mask tensor")?;
+    let mask_tensor =
+        Tensor::from_array((shape.clone(), mask.clone())).context("build attention_mask tensor")?;
 
     let mut inputs: Vec<(&str, Tensor<i64>)> =
         vec![("input_ids", ids), ("attention_mask", mask_tensor)];
@@ -230,18 +224,20 @@ fn embed_http(url: &str, model: &str, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         .timeout(std::time::Duration::from_secs(30))
         .send_json(serde_json::json!({ "input": texts, "model": model }))
         .map_err(|err| anyhow!("embedding service {url}: {err}"))?;
-    let value: serde_json::Value = response
-        .into_json()
-        .context("parse embedding response")?;
+    let value: serde_json::Value = response.into_json().context("parse embedding response")?;
+    parse_embeddings(&value, texts.len())
+}
+
+fn parse_embeddings(value: &serde_json::Value, expected: usize) -> Result<Vec<Vec<f32>>> {
     let data = value
         .get("data")
         .and_then(|value| value.as_array())
         .ok_or_else(|| anyhow!("embedding response has no data array"))?;
-    if data.len() != texts.len() {
+    if data.len() != expected {
         bail!(
             "embedding service returned {} vectors for {} texts",
             data.len(),
-            texts.len()
+            expected
         );
     }
     let mut vectors = Vec::with_capacity(data.len());
@@ -450,6 +446,37 @@ mod tests {
         let bytes = encode_vector(&vector);
         assert_eq!(decode_vector(&bytes), vector);
         assert_eq!(dot(&vector, &vector), 1.3125);
+    }
+
+    #[test]
+    fn http_embeddings_parse_and_normalise() {
+        let mut embedding = vec![0.0f64; MODEL_DIMS];
+        embedding[0] = 3.0;
+        embedding[1] = 4.0;
+        let value = serde_json::json!({ "data": [{ "embedding": embedding }] });
+        let vectors = parse_embeddings(&value, 1).expect("parse embeddings");
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(vectors[0].len(), MODEL_DIMS);
+        assert!((vectors[0][0] - 0.6).abs() < 1e-6);
+        assert!((vectors[0][1] - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn http_embeddings_reject_count_mismatch() {
+        let value = serde_json::json!({ "data": [] });
+        assert!(parse_embeddings(&value, 1).is_err());
+    }
+
+    #[test]
+    fn http_embeddings_reject_wrong_dims() {
+        let value = serde_json::json!({ "data": [{ "embedding": [1.0, 2.0] }] });
+        assert!(parse_embeddings(&value, 1).is_err());
+    }
+
+    #[test]
+    fn http_embeddings_reject_missing_data() {
+        let value = serde_json::json!({ "error": "boom" });
+        assert!(parse_embeddings(&value, 1).is_err());
     }
 
     #[test]

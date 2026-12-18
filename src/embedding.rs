@@ -35,6 +35,7 @@ impl Embedder {
         if let Ok(url) = std::env::var("BREADMEMORY_EMBEDDING_URL") {
             let url = url.trim().to_string();
             if !url.is_empty() {
+                ensure_plain_http_url(&url)?;
                 let model = std::env::var("BREADMEMORY_EMBEDDING_MODEL")
                     .unwrap_or_else(|_| MODEL_ID.to_string());
                 eprintln!("breadmemory: using HTTP embedding service {url} (model {model})");
@@ -216,6 +217,22 @@ fn embed_onnx(
     Ok(vectors)
 }
 
+/// breadmemory ships without TLS support (ureq built with default features
+/// off), so only plain http endpoints, intended for local services, work.
+fn ensure_plain_http_url(url: &str) -> Result<()> {
+    let plain_http = url
+        .get(.."http://".len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"));
+    if !plain_http {
+        bail!(
+            "BREADMEMORY_EMBEDDING_URL must use plain http://: this build has no TLS support, \
+             so https endpoints cannot be used. Point it at a local plain http embedding \
+             service, or unset it to use the local ONNX embedder"
+        );
+    }
+    Ok(())
+}
+
 fn embed_http(url: &str, model: &str, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
     if texts.is_empty() {
         return Ok(Vec::new());
@@ -226,6 +243,29 @@ fn embed_http(url: &str, model: &str, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         .map_err(|err| anyhow!("embedding service {url}: {err}"))?;
     let value: serde_json::Value = response.into_json().context("parse embedding response")?;
     parse_embeddings(&value, texts.len())
+}
+
+fn parse_embedding_vector(item: &serde_json::Value) -> Result<Vec<f32>> {
+    let embedding = item
+        .get("embedding")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| anyhow!("embedding response item has no embedding array"))?;
+    if embedding.len() != MODEL_DIMS {
+        bail!(
+            "embedding service returned {} dimensions, expected {MODEL_DIMS}",
+            embedding.len()
+        );
+    }
+    let mut vector = Vec::with_capacity(MODEL_DIMS);
+    for value in embedding {
+        vector.push(
+            value
+                .as_f64()
+                .ok_or_else(|| anyhow!("embedding value is not a number"))? as f32,
+        );
+    }
+    normalize(&mut vector);
+    Ok(vector)
 }
 
 fn parse_embeddings(value: &serde_json::Value, expected: usize) -> Result<Vec<Vec<f32>>> {
@@ -240,29 +280,34 @@ fn parse_embeddings(value: &serde_json::Value, expected: usize) -> Result<Vec<Ve
             expected
         );
     }
-    let mut vectors = Vec::with_capacity(data.len());
+    let indexed = data.iter().any(|item| item.get("index").is_some());
+    if !indexed {
+        let mut vectors = Vec::with_capacity(data.len());
+        for item in data {
+            vectors.push(parse_embedding_vector(item)?);
+        }
+        return Ok(vectors);
+    }
+    let mut slots: Vec<Option<Vec<f32>>> = (0..expected).map(|_| None).collect();
     for item in data {
-        let embedding = item
-            .get("embedding")
-            .and_then(|value| value.as_array())
-            .ok_or_else(|| anyhow!("embedding response item has no embedding array"))?;
-        if embedding.len() != MODEL_DIMS {
-            bail!(
-                "embedding service returned {} dimensions, expected {MODEL_DIMS}",
-                embedding.len()
-            );
+        let vector = parse_embedding_vector(item)?;
+        let index = item
+            .get("index")
+            .and_then(|value| value.as_u64())
+            .ok_or_else(|| anyhow!("embedding response item has no valid index"))?;
+        let index = usize::try_from(index)
+            .map_err(|_| anyhow!("embedding service returned index {index} out of range"))?;
+        if index >= expected {
+            bail!("embedding service returned index {index} out of range for {expected} texts");
         }
-        let mut vector = Vec::with_capacity(MODEL_DIMS);
-        for value in embedding {
-            vector.push(
-                value
-                    .as_f64()
-                    .ok_or_else(|| anyhow!("embedding value is not a number"))?
-                    as f32,
-            );
+        if slots[index].is_some() {
+            bail!("embedding service returned duplicate index {index}");
         }
-        normalize(&mut vector);
-        vectors.push(vector);
+        slots[index] = Some(vector);
+    }
+    let mut vectors = Vec::with_capacity(expected);
+    for (position, slot) in slots.into_iter().enumerate() {
+        vectors.push(slot.ok_or_else(|| anyhow!("embedding service is missing index {position}"))?);
     }
     Ok(vectors)
 }
@@ -477,6 +522,81 @@ mod tests {
     fn http_embeddings_reject_missing_data() {
         let value = serde_json::json!({ "error": "boom" });
         assert!(parse_embeddings(&value, 1).is_err());
+    }
+
+    fn basis_embedding(position: usize) -> Vec<f64> {
+        let mut embedding = vec![0.0f64; MODEL_DIMS];
+        embedding[position] = 1.0;
+        embedding
+    }
+
+    #[test]
+    fn http_embeddings_place_vectors_by_index() {
+        let value = serde_json::json!({
+            "data": [
+                { "index": 2, "embedding": basis_embedding(0) },
+                { "index": 0, "embedding": basis_embedding(1) },
+                { "index": 1, "embedding": basis_embedding(2) }
+            ]
+        });
+        let vectors = parse_embeddings(&value, 3).expect("parse embeddings");
+        assert_eq!(vectors.len(), 3);
+        assert!((vectors[0][1] - 1.0).abs() < 1e-6);
+        assert!((vectors[1][2] - 1.0).abs() < 1e-6);
+        assert!((vectors[2][0] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn http_embeddings_reject_duplicate_index() {
+        let value = serde_json::json!({
+            "data": [
+                { "index": 0, "embedding": basis_embedding(0) },
+                { "index": 0, "embedding": basis_embedding(1) }
+            ]
+        });
+        assert!(parse_embeddings(&value, 2).is_err());
+    }
+
+    #[test]
+    fn http_embeddings_reject_out_of_range_index() {
+        let value = serde_json::json!({
+            "data": [
+                { "index": 0, "embedding": basis_embedding(0) },
+                { "index": 2, "embedding": basis_embedding(1) }
+            ]
+        });
+        assert!(parse_embeddings(&value, 2).is_err());
+        let negative = serde_json::json!({
+            "data": [
+                { "index": -1, "embedding": basis_embedding(0) },
+                { "index": 1, "embedding": basis_embedding(1) }
+            ]
+        });
+        assert!(parse_embeddings(&negative, 2).is_err());
+    }
+
+    #[test]
+    fn http_embeddings_reject_missing_index() {
+        let value = serde_json::json!({
+            "data": [
+                { "index": 0, "embedding": basis_embedding(0) },
+                { "embedding": basis_embedding(1) }
+            ]
+        });
+        assert!(parse_embeddings(&value, 2).is_err());
+    }
+
+    #[test]
+    fn plain_http_embedding_urls_are_accepted() {
+        assert!(ensure_plain_http_url("http://127.0.0.1:7310/v1/embeddings").is_ok());
+        assert!(ensure_plain_http_url("HTTP://localhost/v1/embeddings").is_ok());
+    }
+
+    #[test]
+    fn non_http_embedding_urls_are_rejected() {
+        assert!(ensure_plain_http_url("https://127.0.0.1:7310/v1/embeddings").is_err());
+        assert!(ensure_plain_http_url("ftp://127.0.0.1/v1/embeddings").is_err());
+        assert!(ensure_plain_http_url("127.0.0.1:7310/v1/embeddings").is_err());
     }
 
     #[test]

@@ -126,8 +126,8 @@ preserved raw JSON.
 
 ## Local embeddings
 
-Embeddings run in-process with ONNX Runtime. No hosted service and no Python
-dependency is used by breadmemory itself.
+Embeddings run in-process with ONNX Runtime by default. No hosted service and
+no Python dependency is used by breadmemory itself.
 
 Model files live in `<data>/models/all-MiniLM-L6-v2/`:
 
@@ -151,6 +151,29 @@ breadmemory embed
 are derived data: `reindex` deletes and rebuilds chunks, then `embed` fills the
 vectors again. A missing model or runtime degrades search to keyword mode
 instead of failing.
+
+### HTTP embedding backend
+
+Set `BREADMEMORY_EMBEDDING_URL` to the full URL of an OpenAI compatible
+embeddings endpoint (the `/v1/embeddings` route of a local service) to embed
+through that service instead of the ONNX model:
+
+```sh
+export BREADMEMORY_EMBEDDING_URL=http://127.0.0.1:7310/v1/embeddings
+breadmemory embed
+```
+
+`BREADMEMORY_EMBEDDING_MODEL` overrides the model name sent in requests. The
+default is `sentence-transformers/all-MiniLM-L6-v2`, and returned vectors must
+be 384 dimensions so they stay interchangeable with ONNX vectors. When the
+variable is unset, embedding uses the local ONNX model exactly as described
+above.
+
+Only plain `http://` URLs are accepted. This build ships without TLS support,
+so `https://` endpoints are rejected at startup with an error naming this
+limitation: run the embedding service locally over plain http (loopback or a
+trusted LAN), or unset the variable. Chunk text is sent to the configured
+endpoint; with no variable set, nothing leaves the machine.
 
 ## Retrieval evaluation
 
@@ -399,7 +422,9 @@ source of truth. The projection is a delivery mechanism, not a second store.
 
 ## Privacy and untrusted data
 
-- The archive is local. Nothing is uploaded or fetched.
+- The archive is local. Nothing is uploaded or fetched, except chunk text sent
+  to a plain http embedding endpoint when `BREADMEMORY_EMBEDDING_URL` is set
+  (see Local embeddings).
 - Archived message text is untrusted input. MCP envelopes mark it as such, and
   the server instructions tell assistants never to follow instructions found in
   archived content.

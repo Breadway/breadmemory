@@ -14,15 +14,37 @@ pub const MODEL_ID: &str = "sentence-transformers/all-MiniLM-L6-v2";
 pub const MODEL_DIMS: usize = 384;
 pub const MAX_TOKENS: usize = 128;
 
-pub struct Embedder {
+enum Backend {
+    Onnx(Box<OnnxBackend>),
+    Http { url: String, model: String },
+}
+
+struct OnnxBackend {
     session: Session,
     tokenizer: Tokenizer,
     with_token_type_ids: bool,
     sentence_embedding: bool,
 }
 
+pub struct Embedder {
+    backend: Backend,
+}
+
 impl Embedder {
     pub fn load(model_dir: &Path) -> Result<Self> {
+        if let Ok(url) = std::env::var("BREADMEMORY_EMBEDDING_URL") {
+            let url = url.trim().to_string();
+            if !url.is_empty() {
+                ensure_plain_http_url(&url)?;
+                let model = std::env::var("BREADMEMORY_EMBEDDING_MODEL")
+                    .unwrap_or_else(|_| MODEL_ID.to_string());
+                eprintln!("breadmemory: using HTTP embedding service {url} (model {model})");
+                return Ok(Self {
+                    backend: Backend::Http { url, model },
+                });
+            }
+        }
+
         let model_path = model_dir.join("model.onnx");
         let tokenizer_path = model_dir.join("tokenizer.json");
         if !model_path.exists() || !tokenizer_path.exists() {
@@ -63,116 +85,231 @@ impl Embedder {
             .any(|output| output.name() == "sentence_embedding");
 
         Ok(Self {
-            session,
-            tokenizer,
-            with_token_type_ids,
-            sentence_embedding,
+            backend: Backend::Onnx(Box::new(OnnxBackend {
+                session,
+                tokenizer,
+                with_token_type_ids,
+                sentence_embedding,
+            })),
         })
     }
 
     /// Embed a batch of texts. Vectors are mean-pooled and L2-normalised.
     pub fn embed(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
+        match &mut self.backend {
+            Backend::Onnx(onnx) => embed_onnx(
+                &mut onnx.session,
+                &onnx.tokenizer,
+                onnx.with_token_type_ids,
+                onnx.sentence_embedding,
+                texts,
+            ),
+            Backend::Http { url, model } => embed_http(url, model, texts),
         }
-        let owned: Vec<String> = texts.iter().map(|text| (*text).to_string()).collect();
-        let encodings = self
-            .tokenizer
-            .encode_batch(owned, true)
-            .map_err(|err| anyhow!("tokenize batch: {err}"))?;
-        let batch = encodings.len();
-        let seq_len = encodings
-            .iter()
-            .map(|encoding| encoding.get_ids().len())
-            .max()
-            .unwrap_or(0);
-        if batch == 0 || seq_len == 0 {
-            bail!("tokenizer produced an empty batch");
+    }
+}
+
+fn embed_onnx(
+    session: &mut Session,
+    tokenizer: &Tokenizer,
+    with_token_type_ids: bool,
+    sentence_embedding: bool,
+    texts: &[&str],
+) -> Result<Vec<Vec<f32>>> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owned: Vec<String> = texts.iter().map(|text| (*text).to_string()).collect();
+    let encodings = tokenizer
+        .encode_batch(owned, true)
+        .map_err(|err| anyhow!("tokenize batch: {err}"))?;
+    let batch = encodings.len();
+    let seq_len = encodings
+        .iter()
+        .map(|encoding| encoding.get_ids().len())
+        .max()
+        .unwrap_or(0);
+    if batch == 0 || seq_len == 0 {
+        bail!("tokenizer produced an empty batch");
+    }
+
+    let mut ids = vec![0i64; batch * seq_len];
+    let mut mask = vec![0i64; batch * seq_len];
+    let mut types = vec![0i64; batch * seq_len];
+    for (row, encoding) in encodings.iter().enumerate() {
+        for (col, id) in encoding.get_ids().iter().enumerate() {
+            ids[row * seq_len + col] = *id as i64;
         }
-
-        let mut ids = vec![0i64; batch * seq_len];
-        let mut mask = vec![0i64; batch * seq_len];
-        let mut types = vec![0i64; batch * seq_len];
-        for (row, encoding) in encodings.iter().enumerate() {
-            for (col, id) in encoding.get_ids().iter().enumerate() {
-                ids[row * seq_len + col] = *id as i64;
-            }
-            for (col, value) in encoding.get_attention_mask().iter().enumerate() {
-                mask[row * seq_len + col] = *value as i64;
-            }
-            for (col, value) in encoding.get_type_ids().iter().enumerate() {
-                types[row * seq_len + col] = *value as i64;
-            }
+        for (col, value) in encoding.get_attention_mask().iter().enumerate() {
+            mask[row * seq_len + col] = *value as i64;
         }
-
-        let shape = vec![batch as i64, seq_len as i64];
-        let ids = Tensor::from_array((shape.clone(), ids)).context("build input_ids tensor")?;
-        let mask_tensor = Tensor::from_array((shape.clone(), mask.clone()))
-            .context("build attention_mask tensor")?;
-
-        let mut inputs: Vec<(&str, Tensor<i64>)> =
-            vec![("input_ids", ids), ("attention_mask", mask_tensor)];
-        if self.with_token_type_ids {
-            inputs.push((
-                "token_type_ids",
-                Tensor::from_array((shape, types)).context("build token_type_ids tensor")?,
-            ));
+        for (col, value) in encoding.get_type_ids().iter().enumerate() {
+            types[row * seq_len + col] = *value as i64;
         }
-        let outputs = self.session.run(inputs).context("run embedding model")?;
+    }
 
-        if self.sentence_embedding {
-            let (out_shape, data) = outputs["sentence_embedding"]
-                .try_extract_tensor::<f32>()
-                .context("extract sentence_embedding")?;
-            let dims = *out_shape.last().unwrap_or(&0) as usize;
-            if dims != MODEL_DIMS {
-                bail!("model returned {dims} dimensions, expected {MODEL_DIMS}");
-            }
-            let mut vectors = Vec::with_capacity(batch);
-            for row in 0..batch {
-                let start = row * dims;
-                let mut vector = data[start..start + dims].to_vec();
-                normalize(&mut vector);
-                vectors.push(vector);
-            }
-            return Ok(vectors);
-        }
+    let shape = vec![batch as i64, seq_len as i64];
+    let ids = Tensor::from_array((shape.clone(), ids)).context("build input_ids tensor")?;
+    let mask_tensor =
+        Tensor::from_array((shape.clone(), mask.clone())).context("build attention_mask tensor")?;
 
-        let (out_shape, data) = outputs["last_hidden_state"]
+    let mut inputs: Vec<(&str, Tensor<i64>)> =
+        vec![("input_ids", ids), ("attention_mask", mask_tensor)];
+    if with_token_type_ids {
+        inputs.push((
+            "token_type_ids",
+            Tensor::from_array((shape, types)).context("build token_type_ids tensor")?,
+        ));
+    }
+    let outputs = session.run(inputs).context("run embedding model")?;
+
+    if sentence_embedding {
+        let (out_shape, data) = outputs["sentence_embedding"]
             .try_extract_tensor::<f32>()
-            .context("extract last_hidden_state")?;
-        if out_shape.len() != 3 {
-            bail!("unexpected last_hidden_state rank: {}", out_shape.len());
-        }
-        let out_seq = out_shape[1] as usize;
-        let dims = out_shape[2] as usize;
+            .context("extract sentence_embedding")?;
+        let dims = *out_shape.last().unwrap_or(&0) as usize;
         if dims != MODEL_DIMS {
             bail!("model returned {dims} dimensions, expected {MODEL_DIMS}");
         }
-
         let mut vectors = Vec::with_capacity(batch);
         for row in 0..batch {
-            let mut vector = vec![0f32; dims];
-            let mut count = 0f32;
-            for token in 0..out_seq {
-                if mask[row * seq_len + token] == 0 {
-                    continue;
-                }
-                count += 1.0;
-                let offset = (row * out_seq + token) * dims;
-                for (dim, value) in data[offset..offset + dims].iter().enumerate() {
-                    vector[dim] += *value;
-                }
-            }
-            let divisor = count.max(1.0);
-            for value in &mut vector {
-                *value /= divisor;
-            }
+            let start = row * dims;
+            let mut vector = data[start..start + dims].to_vec();
             normalize(&mut vector);
             vectors.push(vector);
         }
-        Ok(vectors)
+        return Ok(vectors);
     }
+
+    let (out_shape, data) = outputs["last_hidden_state"]
+        .try_extract_tensor::<f32>()
+        .context("extract last_hidden_state")?;
+    if out_shape.len() != 3 {
+        bail!("unexpected last_hidden_state rank: {}", out_shape.len());
+    }
+    let out_seq = out_shape[1] as usize;
+    let dims = out_shape[2] as usize;
+    if dims != MODEL_DIMS {
+        bail!("model returned {dims} dimensions, expected {MODEL_DIMS}");
+    }
+
+    let mut vectors = Vec::with_capacity(batch);
+    for row in 0..batch {
+        let mut vector = vec![0f32; dims];
+        let mut count = 0f32;
+        for token in 0..out_seq {
+            if mask[row * seq_len + token] == 0 {
+                continue;
+            }
+            count += 1.0;
+            let offset = (row * out_seq + token) * dims;
+            for (dim, value) in data[offset..offset + dims].iter().enumerate() {
+                vector[dim] += *value;
+            }
+        }
+        let divisor = count.max(1.0);
+        for value in &mut vector {
+            *value /= divisor;
+        }
+        normalize(&mut vector);
+        vectors.push(vector);
+    }
+    Ok(vectors)
+}
+
+/// breadmemory ships without TLS support (ureq built with default features
+/// off), so only plain http endpoints, intended for local services, work.
+fn ensure_plain_http_url(url: &str) -> Result<()> {
+    let plain_http = url
+        .get(.."http://".len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"));
+    if !plain_http {
+        bail!(
+            "BREADMEMORY_EMBEDDING_URL must use plain http://: this build has no TLS support, \
+             so https endpoints cannot be used. Point it at a local plain http embedding \
+             service, or unset it to use the local ONNX embedder"
+        );
+    }
+    Ok(())
+}
+
+fn embed_http(url: &str, model: &str, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let response = ureq::post(url)
+        .timeout(std::time::Duration::from_secs(30))
+        .send_json(serde_json::json!({ "input": texts, "model": model }))
+        .map_err(|err| anyhow!("embedding service {url}: {err}"))?;
+    let value: serde_json::Value = response.into_json().context("parse embedding response")?;
+    parse_embeddings(&value, texts.len())
+}
+
+fn parse_embedding_vector(item: &serde_json::Value) -> Result<Vec<f32>> {
+    let embedding = item
+        .get("embedding")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| anyhow!("embedding response item has no embedding array"))?;
+    if embedding.len() != MODEL_DIMS {
+        bail!(
+            "embedding service returned {} dimensions, expected {MODEL_DIMS}",
+            embedding.len()
+        );
+    }
+    let mut vector = Vec::with_capacity(MODEL_DIMS);
+    for value in embedding {
+        vector.push(
+            value
+                .as_f64()
+                .ok_or_else(|| anyhow!("embedding value is not a number"))? as f32,
+        );
+    }
+    normalize(&mut vector);
+    Ok(vector)
+}
+
+fn parse_embeddings(value: &serde_json::Value, expected: usize) -> Result<Vec<Vec<f32>>> {
+    let data = value
+        .get("data")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| anyhow!("embedding response has no data array"))?;
+    if data.len() != expected {
+        bail!(
+            "embedding service returned {} vectors for {} texts",
+            data.len(),
+            expected
+        );
+    }
+    let indexed = data.iter().any(|item| item.get("index").is_some());
+    if !indexed {
+        let mut vectors = Vec::with_capacity(data.len());
+        for item in data {
+            vectors.push(parse_embedding_vector(item)?);
+        }
+        return Ok(vectors);
+    }
+    let mut slots: Vec<Option<Vec<f32>>> = (0..expected).map(|_| None).collect();
+    for item in data {
+        let vector = parse_embedding_vector(item)?;
+        let index = item
+            .get("index")
+            .and_then(|value| value.as_u64())
+            .ok_or_else(|| anyhow!("embedding response item has no valid index"))?;
+        let index = usize::try_from(index)
+            .map_err(|_| anyhow!("embedding service returned index {index} out of range"))?;
+        if index >= expected {
+            bail!("embedding service returned index {index} out of range for {expected} texts");
+        }
+        if slots[index].is_some() {
+            bail!("embedding service returned duplicate index {index}");
+        }
+        slots[index] = Some(vector);
+    }
+    let mut vectors = Vec::with_capacity(expected);
+    for (position, slot) in slots.into_iter().enumerate() {
+        vectors.push(slot.ok_or_else(|| anyhow!("embedding service is missing index {position}"))?);
+    }
+    Ok(vectors)
 }
 
 fn normalize(vector: &mut [f32]) {
@@ -354,6 +491,112 @@ mod tests {
         let bytes = encode_vector(&vector);
         assert_eq!(decode_vector(&bytes), vector);
         assert_eq!(dot(&vector, &vector), 1.3125);
+    }
+
+    #[test]
+    fn http_embeddings_parse_and_normalise() {
+        let mut embedding = vec![0.0f64; MODEL_DIMS];
+        embedding[0] = 3.0;
+        embedding[1] = 4.0;
+        let value = serde_json::json!({ "data": [{ "embedding": embedding }] });
+        let vectors = parse_embeddings(&value, 1).expect("parse embeddings");
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(vectors[0].len(), MODEL_DIMS);
+        assert!((vectors[0][0] - 0.6).abs() < 1e-6);
+        assert!((vectors[0][1] - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn http_embeddings_reject_count_mismatch() {
+        let value = serde_json::json!({ "data": [] });
+        assert!(parse_embeddings(&value, 1).is_err());
+    }
+
+    #[test]
+    fn http_embeddings_reject_wrong_dims() {
+        let value = serde_json::json!({ "data": [{ "embedding": [1.0, 2.0] }] });
+        assert!(parse_embeddings(&value, 1).is_err());
+    }
+
+    #[test]
+    fn http_embeddings_reject_missing_data() {
+        let value = serde_json::json!({ "error": "boom" });
+        assert!(parse_embeddings(&value, 1).is_err());
+    }
+
+    fn basis_embedding(position: usize) -> Vec<f64> {
+        let mut embedding = vec![0.0f64; MODEL_DIMS];
+        embedding[position] = 1.0;
+        embedding
+    }
+
+    #[test]
+    fn http_embeddings_place_vectors_by_index() {
+        let value = serde_json::json!({
+            "data": [
+                { "index": 2, "embedding": basis_embedding(0) },
+                { "index": 0, "embedding": basis_embedding(1) },
+                { "index": 1, "embedding": basis_embedding(2) }
+            ]
+        });
+        let vectors = parse_embeddings(&value, 3).expect("parse embeddings");
+        assert_eq!(vectors.len(), 3);
+        assert!((vectors[0][1] - 1.0).abs() < 1e-6);
+        assert!((vectors[1][2] - 1.0).abs() < 1e-6);
+        assert!((vectors[2][0] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn http_embeddings_reject_duplicate_index() {
+        let value = serde_json::json!({
+            "data": [
+                { "index": 0, "embedding": basis_embedding(0) },
+                { "index": 0, "embedding": basis_embedding(1) }
+            ]
+        });
+        assert!(parse_embeddings(&value, 2).is_err());
+    }
+
+    #[test]
+    fn http_embeddings_reject_out_of_range_index() {
+        let value = serde_json::json!({
+            "data": [
+                { "index": 0, "embedding": basis_embedding(0) },
+                { "index": 2, "embedding": basis_embedding(1) }
+            ]
+        });
+        assert!(parse_embeddings(&value, 2).is_err());
+        let negative = serde_json::json!({
+            "data": [
+                { "index": -1, "embedding": basis_embedding(0) },
+                { "index": 1, "embedding": basis_embedding(1) }
+            ]
+        });
+        assert!(parse_embeddings(&negative, 2).is_err());
+    }
+
+    #[test]
+    fn http_embeddings_reject_missing_index() {
+        let value = serde_json::json!({
+            "data": [
+                { "index": 0, "embedding": basis_embedding(0) },
+                { "embedding": basis_embedding(1) }
+            ]
+        });
+        assert!(parse_embeddings(&value, 2).is_err());
+    }
+
+    #[test]
+    fn plain_http_embedding_urls_are_accepted() {
+        assert!(ensure_plain_http_url("http://127.0.0.1:7310/v1/embeddings").is_ok());
+        assert!(ensure_plain_http_url("HTTP://localhost/v1/embeddings").is_ok());
+    }
+
+    #[test]
+    fn non_http_embedding_urls_are_rejected() {
+        assert!(ensure_plain_http_url("https://127.0.0.1:7310/v1/embeddings").is_err());
+        assert!(ensure_plain_http_url("ftp://127.0.0.1/v1/embeddings").is_err());
+        assert!(ensure_plain_http_url("127.0.0.1:7310/v1/embeddings").is_err());
     }
 
     #[test]

@@ -3,6 +3,8 @@ name: check
 # GitHub-hosted dual-run for INFRA-327. Mirrors the Forgejo check; the
 # Forgejo workflow stays in place as the fallback.
 on:
+  pull_request:
+    branches: ['main']
   push:
     branches: ['feature/**', 'fix/**', 'main']
   workflow_dispatch:
